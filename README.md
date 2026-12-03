@@ -1,2 +1,6 @@
 # print-manager
-printing management for windows
+Менеджер печати для windows.
+
+Чтобы добавить программу в контекстное меню windows скачайте файл reestr.reg, откройте его в блокноте и везде, где это нужно, вставьте путь к вашей программе (НЕ ПЕРЕМЕЩАЙТЕ ПРОГРАММУ В ДРУГИЕ ДИРЕКТОРИИ В БУДУЩЕМ)
+
+<img width="1491" height="844" alt="изображение" src="https://github.com/user-attachments/assets/c1b81979-7faa-43eb-8942-33ad41e523a4" />
