@@ -7,10 +7,11 @@ from PyQt5.QtWidgets import (
     QSpinBox, QComboBox, QGraphicsScene, QGraphicsView,
     QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsLineItem,
     QGraphicsSimpleTextItem, QMessageBox, QSplitter, QGroupBox,
-    QFormLayout, QCheckBox, QFrame
+    QFormLayout, QCheckBox, QFrame, QMenu, QAction
 )
 from PyQt5.QtGui import (
-    QPixmap, QPainter, QImage, QPen, QColor, QBrush, QCursor, QFont
+    QPixmap, QPainter, QImage, QPen, QColor, QBrush, QCursor, QFont,
+    QTransform
 )
 from PyQt5.QtCore import Qt, QRectF, QSize, QPointF, QSizeF, QLineF
 from PyQt5.QtPrintSupport import QPrinter, QPrintDialog, QPrintPreviewDialog
@@ -147,6 +148,24 @@ QToolTip {
     border: 1px solid #3a3a3a; padding: 4px;
 }
 QFrame#separator { background-color: #3a3a3a; max-height: 1px; }
+QMenu {
+    background-color: #252526;
+    border: 1px solid #3a3a3a;
+    padding: 4px;
+}
+QMenu::item {
+    padding: 6px 24px 6px 16px;
+    border-radius: 3px;
+}
+QMenu::item:selected {
+    background-color: #0e639c;
+    color: #ffffff;
+}
+QMenu::separator {
+    height: 1px;
+    background-color: #3a3a3a;
+    margin: 4px 8px;
+}
 """
 
 
@@ -157,6 +176,8 @@ class PhotoItem:
         self.size_mm = size_mm
         self.pixmap = QPixmap(path)
         self.graphics_item = None
+        self.rotation = 0
+        self.selected = False
 
 
 class ZoomableView(QGraphicsView):
@@ -202,15 +223,16 @@ class SheetScene(QGraphicsScene):
         self.paper_h_mm = 297
         self.margin_mm = 10
         self.dpi = 150
-        self.selected_item = None
-        self.ruler_items = []  # графические элементы линеек (не сохраняются при redraw)
+        self.ruler_items = []
 
+    # ----- единицы -----
     def mm_to_px(self, mm):
         return mm / 25.4 * self.dpi
 
     def px_to_mm(self, px):
         return px / self.dpi * 25.4
 
+    # ----- лист -----
     def set_paper(self, w_mm, h_mm, margin_mm):
         self.paper_w_mm = w_mm
         self.paper_h_mm = h_mm
@@ -223,6 +245,7 @@ class SheetScene(QGraphicsScene):
         h = self.mm_to_px(self.paper_h_mm)
         self.setSceneRect(-30, -30, w + 60, h + 60)
 
+    # ----- фото -----
     def add_photo(self, path, auto_place=True):
         pix = QPixmap(path)
         if pix.isNull():
@@ -280,12 +303,82 @@ class SheetScene(QGraphicsScene):
         self.ruler_items.clear()
         self.redraw()
 
+    # ----- выделение -----
+    def selected_photos(self):
+        return [p for p in self.photos if p.selected]
+
+    def clear_selection(self):
+        for p in self.photos:
+            p.selected = False
+        self.redraw()
+
+    def select_photo(self, photo, additive=False):
+        if not additive:
+            for p in self.photos:
+                p.selected = False
+        if photo is not None:
+            photo.selected = True
+        self.redraw()
+
+    def toggle_photo_selection(self, photo):
+        if photo is None:
+            return
+        photo.selected = not photo.selected
+        self.redraw()
+
+    # ----- удаление / дублирование -----
+    def remove_photo(self, photo):
+        if photo in self.photos:
+            self.photos.remove(photo)
+            self.redraw()
+
+    def remove_selected(self):
+        to_remove = [p for p in self.photos if p.selected]
+        for p in to_remove:
+            self.photos.remove(p)
+        self.redraw()
+        return to_remove
+
+    def duplicate_selected(self):
+        new_photos = []
+        for photo in [p for p in self.photos if p.selected]:
+            clone = PhotoItem(photo.path,
+                              QPointF(photo.pos_mm.x() + 5, photo.pos_mm.y() + 5),
+                              QSize(photo.size_mm.width(), photo.size_mm.height()))
+            clone.rotation = photo.rotation
+            self.photos.append(clone)
+            new_photos.append(clone)
+        for p in self.photos:
+            p.selected = False
+        for p in new_photos:
+            p.selected = True
+        self.redraw()
+        return new_photos
+
+    def rotate_photo(self, photo, clockwise=True):
+        if photo is None:
+            return
+        photo.rotation = (photo.rotation + (90 if clockwise else -90)) % 360
+        if photo.rotation in (90, 270):
+            w = photo.size_mm.width()
+            h = photo.size_mm.height()
+            photo.size_mm = QSize(h, w)
+        self.redraw()
+
+    def rotate_selected(self, clockwise=True):
+        for p in self.selected_photos():
+            p.rotation = (p.rotation + (90 if clockwise else -90)) % 360
+            if p.rotation in (90, 270):
+                w = p.size_mm.width()
+                h = p.size_mm.height()
+                p.size_mm = QSize(h, w)
+        self.redraw()
+
+    # ----- отрисовка -----
     def redraw(self):
-        # сохраняем линейки чтобы потом вернуть
         rulers = list(self.ruler_items)
         self.clear()
         self.ruler_items = []
-        self.selected_item = None
 
         paper_rect = QRectF(0, 0,
                             self.mm_to_px(self.paper_w_mm),
@@ -309,7 +402,6 @@ class SheetScene(QGraphicsScene):
         for photo in self.photos:
             self._draw_photo(photo)
 
-        # возвращаем линейки наверх
         for items in rulers:
             for it in items:
                 self.addItem(it)
@@ -322,31 +414,44 @@ class SheetScene(QGraphicsScene):
         h = self.mm_to_px(photo.size_mm.height())
         rect = QRectF(x, y, w, h)
 
-        scaled = photo.pixmap.scaled(int(w), int(h), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        if photo.rotation % 360 == 0:
+            pix = photo.pixmap
+        else:
+            transform = QTransform()
+            transform.rotate(photo.rotation)
+            pix = photo.pixmap.transformed(transform, Qt.SmoothTransformation)
+
+        scaled = pix.scaled(int(w), int(h), Qt.KeepAspectRatio, Qt.SmoothTransformation)
         px_item = QGraphicsPixmapItem(scaled)
         px_item.setPos(x + (w - scaled.width()) / 2, y + (h - scaled.height()) / 2)
         px_item.setZValue(2)
         px_item.setData(0, photo)
-        px_item.setFlag(QGraphicsPixmapItem.ItemIsSelectable, True)
         self.addItem(px_item)
         photo.graphics_item = px_item
 
+        # рамка: синяя, если выделено; серая в остальных случаях
+        if photo.selected:
+            frame_pen = QPen(QColor(14, 99, 156), 2)
+        else:
+            frame_pen = QPen(QColor(120, 120, 120), 1)
         frame = QGraphicsRectItem(rect)
-        frame.setPen(QPen(QColor(120, 120, 120), 1))
+        frame.setPen(frame_pen)
         frame.setBrush(QColor(0, 0, 0, 0))
         frame.setZValue(3)
         frame.setData(0, photo)
         self.addItem(frame)
 
-        for corner in ("tl", "tr", "bl", "br"):
-            hx, hy = self._corner_pos(rect, corner)
-            handle = QGraphicsRectItem(hx, hy, HANDLE_SIZE, HANDLE_SIZE)
-            handle.setBrush(QColor(14, 99, 156))
-            handle.setPen(QPen(QColor(200, 200, 200), 1))
-            handle.setZValue(4)
-            handle.setData(1, photo)
-            handle.setData(2, corner)
-            self.addItem(handle)
+        # маркеры ресайза — только у выделенных
+        if photo.selected:
+            for corner in ("tl", "tr", "bl", "br"):
+                hx, hy = self._corner_pos(rect, corner)
+                handle = QGraphicsRectItem(hx, hy, HANDLE_SIZE, HANDLE_SIZE)
+                handle.setBrush(QColor(14, 99, 156))
+                handle.setPen(QPen(QColor(200, 200, 200), 1))
+                handle.setZValue(4)
+                handle.setData(1, photo)
+                handle.setData(2, corner)
+                self.addItem(handle)
 
     @staticmethod
     def _corner_pos(rect, corner):
@@ -359,39 +464,34 @@ class SheetScene(QGraphicsScene):
             return rect.left() - half, rect.bottom() - half
         return rect.right() - half, rect.bottom() - half
 
-    # ---------- Линейка ----------
+    # ----- линейка -----
     def draw_ruler(self, p1_scene, p2_scene):
-        """Рисует отрезок-линейку между двумя точками сцены (в пикселях).
-        Возвращает длину в мм."""
         dx_mm = self.px_to_mm(p2_scene.x() - p1_scene.x())
         dy_mm = self.px_to_mm(p2_scene.y() - p1_scene.y())
         length_mm = math.hypot(dx_mm, dy_mm)
 
-        pen = QPen(QColor(255, 120, 60), 2)
         line = QGraphicsLineItem(QLineF(p1_scene, p2_scene))
-        line.setPen(pen)
+        line.setPen(QPen(QColor(255, 120, 60), 2))
         line.setZValue(10)
         self.addItem(line)
 
-        # Концевые маркеры
+        markers = []
         for pt in (p1_scene, p2_scene):
             marker = QGraphicsRectItem(pt.x() - 4, pt.y() - 4, 8, 8)
             marker.setBrush(QColor(255, 120, 60))
             marker.setPen(QPen(QColor(255, 255, 255), 1))
             marker.setZValue(11)
             self.addItem(marker)
+            markers.append(marker)
 
-        # Подпись
         if length_mm >= 10:
             label_text = f"{length_mm / 10:.2f} см"
         else:
             label_text = f"{length_mm:.1f} мм"
 
         text = QGraphicsSimpleTextItem(label_text)
-        font = QFont("Segoe UI", 10, QFont.Bold)
-        text.setFont(font)
+        text.setFont(QFont("Segoe UI", 10, QFont.Bold))
         text.setBrush(QColor(255, 200, 150))
-        # Полу-прозрачный фон для читаемости
         bg_rect = text.boundingRect()
         mid = QPointF((p1_scene.x() + p2_scene.x()) / 2,
                       (p1_scene.y() + p2_scene.y()) / 2)
@@ -406,12 +506,7 @@ class SheetScene(QGraphicsScene):
         self.addItem(bg)
         self.addItem(text)
 
-        items_group = [line, bg, text]
-        # концевые маркеры тоже добавим чтобы сохранять
-        for it in self.items():
-            if it.zValue() == 11:
-                items_group.append(it)
-        self.ruler_items.append(items_group)
+        self.ruler_items.append([line, bg, text] + markers)
         return length_mm
 
     def clear_rulers(self):
@@ -424,23 +519,48 @@ class PrintManager(QMainWindow):
         super().__init__()
         self.setWindowTitle("Print Manager")
         self.resize(1280, 820)
-        
-        self._initial_file = initial_file
 
         self.scene = SheetScene()
         self.view = ZoomableView(self.scene)
 
-        # Режим инструмента: "select" | "ruler"
         self._tool = "select"
         self._ruler_start = None
         self._ruler_preview = None
 
-        # --- Верхняя панель инструментов ---
+        self._drag_mode = None
+        self._drag_photo = None
+        self._drag_corner = None
+        self._drag_start = None
+        self._initial_rect = None
+
+        self._build_ui()
+        self._connect_signals()
+
+        self.on_paper_changed()
+
+        self.view.mousePressEvent = self._view_mouse_press
+        self.view.mouseMoveEvent = self._view_mouse_move
+        self.view.mouseReleaseEvent = self._view_mouse_release
+        self.view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(self._canvas_context_menu)
+
+        self.view.setFocusPolicy(Qt.StrongFocus)
+        self.view.keyPressEvent = self._view_key_press
+
+        if initial_file and os.path.isfile(initial_file):
+            photo = self.scene.add_photo(initial_file)
+            if photo:
+                self._register_photo_in_list(photo)
+                self.scene.select_photo(photo)
+                self.view.fit_page()
+
+    # ----- UI -----
+    def _build_ui(self):
+        # верхняя панель
         toolbar = QWidget()
-        toolbar.setObjectName("toolbar")
-        tb_layout = QHBoxLayout(toolbar)
-        tb_layout.setContentsMargins(12, 10, 12, 10)
-        tb_layout.setSpacing(8)
+        tb = QHBoxLayout(toolbar)
+        tb.setContentsMargins(12, 10, 12, 10)
+        tb.setSpacing(8)
 
         title = QLabel("PRINT MANAGER")
         title.setStyleSheet(
@@ -448,56 +568,44 @@ class PrintManager(QMainWindow):
             "letter-spacing: 2px; background: transparent;"
         )
 
-        btn_add = QPushButton("Добавить")
-        btn_add.clicked.connect(self.add_images)
-
-        btn_clear = QPushButton("Очистить")
-        btn_clear.clicked.connect(self.clear_sheet)
-
-        btn_auto = QPushButton("Сетка")
-        btn_auto.clicked.connect(self.auto_layout)
+        self.btn_add = QPushButton("Добавить")
+        self.btn_delete = QPushButton("Удалить")
+        self.btn_duplicate = QPushButton("Дублировать")
+        self.btn_auto = QPushButton("Сетка")
 
         self.btn_ruler = QPushButton("Линейка")
         self.btn_ruler.setCheckable(True)
         self.btn_ruler.setToolTip("Измерение расстояний в см")
-        self.btn_ruler.toggled.connect(self.on_ruler_toggled)
 
-        btn_clear_rulers = QPushButton("Убрать линейки")
-        btn_clear_rulers.clicked.connect(self.clear_rulers)
+        self.btn_clear_rulers = QPushButton("Убрать линейки")
 
-        btn_fit = QPushButton("Вписать")
-        btn_fit.clicked.connect(self.view.fit_page)
+        self.btn_fit = QPushButton("Вписать")
+        self.btn_reset = QPushButton("100%")
+        self.btn_preview = QPushButton("Предпросмотр")
+        self.btn_print = QPushButton("Печать")
+        self.btn_print.setObjectName("primary")
 
-        btn_reset = QPushButton("100%")
-        btn_reset.clicked.connect(self.view.reset_zoom)
+        tb.addWidget(title)
+        tb.addStretch()
+        tb.addWidget(self.btn_add)
+        tb.addWidget(self.btn_delete)
+        tb.addWidget(self.btn_duplicate)
+        tb.addWidget(self.btn_auto)
+        tb.addSpacing(8)
+        tb.addWidget(self.btn_ruler)
+        tb.addWidget(self.btn_clear_rulers)
+        tb.addSpacing(8)
+        tb.addWidget(self.btn_fit)
+        tb.addWidget(self.btn_reset)
+        tb.addSpacing(16)
+        tb.addWidget(self.btn_preview)
+        tb.addWidget(self.btn_print)
 
-        btn_preview = QPushButton("Предпросмотр")
-        btn_preview.clicked.connect(self.print_preview)
-
-        btn_print = QPushButton("Печать")
-        btn_print.setObjectName("primary")
-        btn_print.clicked.connect(self.print_now)
-
-        tb_layout.addWidget(title)
-        tb_layout.addStretch()
-        tb_layout.addWidget(btn_add)
-        tb_layout.addWidget(btn_clear)
-        tb_layout.addWidget(btn_auto)
-        tb_layout.addSpacing(8)
-        tb_layout.addWidget(self.btn_ruler)
-        tb_layout.addWidget(btn_clear_rulers)
-        tb_layout.addSpacing(8)
-        tb_layout.addWidget(btn_fit)
-        tb_layout.addWidget(btn_reset)
-        tb_layout.addSpacing(16)
-        tb_layout.addWidget(btn_preview)
-        tb_layout.addWidget(btn_print)
-
-        # --- Левая панель ---
+        # левая панель
         sidebar = QWidget()
-        sb_layout = QVBoxLayout(sidebar)
-        sb_layout.setContentsMargins(12, 12, 12, 12)
-        sb_layout.setSpacing(12)
+        sb = QVBoxLayout(sidebar)
+        sb.setContentsMargins(12, 12, 12, 12)
+        sb.setSpacing(12)
 
         paper_group = QGroupBox("Лист")
         pf = QFormLayout(paper_group)
@@ -515,7 +623,7 @@ class PrintManager(QMainWindow):
 
         pf.addRow("Формат", self.paper_combo)
         pf.addRow("Поля", self.margin_spin)
-        sb_layout.addWidget(paper_group)
+        sb.addWidget(paper_group)
 
         photo_group = QGroupBox("Фотография")
         phf = QFormLayout(photo_group)
@@ -530,7 +638,15 @@ class PrintManager(QMainWindow):
 
         phf.addRow("Режим", self.fit_mode)
         phf.addRow(self.keep_aspect)
-        sb_layout.addWidget(photo_group)
+
+        rot_layout = QHBoxLayout()
+        self.btn_rotate_ccw = QPushButton("Против часовой")
+        self.btn_rotate_cw = QPushButton("По часовой")
+        rot_layout.addWidget(self.btn_rotate_ccw)
+        rot_layout.addWidget(self.btn_rotate_cw)
+        phf.addRow("Поворот", rot_layout)
+
+        sb.addWidget(photo_group)
 
         files_group = QGroupBox("Содержимое листа")
         fl = QVBoxLayout(files_group)
@@ -539,10 +655,11 @@ class PrintManager(QMainWindow):
 
         self.file_list = QListWidget()
         self.file_list.setSelectionMode(QListWidget.ExtendedSelection)
+        self.file_list.setContextMenuPolicy(Qt.CustomContextMenu)
         fl.addWidget(self.file_list)
-        sb_layout.addWidget(files_group, 1)
+        sb.addWidget(files_group, 1)
 
-        # --- Центральная область ---
+        # центральная область
         content = QWidget()
         cl = QVBoxLayout(content)
         cl.setContentsMargins(0, 0, 0, 0)
@@ -565,30 +682,30 @@ class PrintManager(QMainWindow):
         splitter.setHandleWidth(3)
         self.setCentralWidget(splitter)
 
+    def _connect_signals(self):
         self.paper_combo.currentTextChanged.connect(self.on_paper_changed)
         self.margin_spin.valueChanged.connect(self.on_margin_changed)
 
-        self.on_paper_changed()
+        self.btn_add.clicked.connect(self.add_images)
+        self.btn_delete.clicked.connect(self.delete_selected)
+        self.btn_duplicate.clicked.connect(self.duplicate_selected)
+        self.btn_auto.clicked.connect(self.auto_layout)
 
-        self._drag_mode = None
-        self._drag_photo = None
-        self._drag_corner = None
-        self._drag_start = None
-        self._initial_rect = None
+        self.btn_ruler.toggled.connect(self.on_ruler_toggled)
+        self.btn_clear_rulers.clicked.connect(self.clear_rulers)
 
-        self.view.mousePressEvent = self._view_mouse_press
-        self.view.mouseMoveEvent = self._view_mouse_move
-        self.view.mouseReleaseEvent = self._view_mouse_release
+        self.btn_fit.clicked.connect(self.view.fit_page)
+        self.btn_reset.clicked.connect(self.view.reset_zoom)
+        self.btn_preview.clicked.connect(self.print_preview)
+        self.btn_print.clicked.connect(self.print_now)
 
-        if self._initial_file and os.path.isfile(self._initial_file):
-            photo = self.scene.add_photo(self._initial_file)
-            if photo:
-                item = QListWidgetItem(os.path.basename(self._initial_file))
-                item.setData(Qt.UserRole, photo)
-                self.file_list.addItem(item)
-                self.view.fit_page()
+        self.btn_rotate_ccw.clicked.connect(lambda: self.rotate_selected(False))
+        self.btn_rotate_cw.clicked.connect(lambda: self.rotate_selected(True))
 
-    # ---------- Лист ----------
+        self.file_list.customContextMenuRequested.connect(self._list_context_menu)
+        self.file_list.itemClicked.connect(self._on_list_item_clicked)
+
+    # ----- лист -----
     def current_paper_mm(self):
         return PAPER_SIZES[self.paper_combo.currentText()]
 
@@ -601,6 +718,92 @@ class PrintManager(QMainWindow):
         self.scene.margin_mm = self.margin_spin.value()
         self.scene.set_paper(*self.current_paper_mm(), self.margin_spin.value())
 
+    # ----- список файлов -----
+    def _register_photo_in_list(self, photo):
+        base = os.path.basename(photo.path)
+        item = QListWidgetItem(base)
+        item.setData(Qt.UserRole, photo)
+        self.file_list.addItem(item)
+        return item
+
+    def _sync_list_selection(self):
+        selected = set(id(p) for p in self.scene.selected_photos())
+        for i in range(self.file_list.count()):
+            item = self.file_list.item(i)
+            photo = item.data(Qt.UserRole)
+            item.setSelected(photo is not None and id(photo) in selected)
+
+    def _on_list_item_clicked(self, item):
+        photo = item.data(Qt.UserRole)
+        if photo is None:
+            return
+        additive = QApplication.keyboardModifiers() & Qt.ControlModifier
+        self.scene.select_photo(photo, additive=additive)
+
+    def _list_context_menu(self, pos):
+        item = self.file_list.itemAt(pos)
+        if item is None:
+            return
+        photo = item.data(Qt.UserRole)
+        if photo is None:
+            return
+        # если фото не выделено — выделяем только его
+        if not photo.selected:
+            self.scene.select_photo(photo)
+
+        menu = QMenu(self)
+        act_dup = menu.addAction("Дублировать")
+        act_rot_cw = menu.addAction("Повернуть по часовой")
+        act_rot_ccw = menu.addAction("Повернуть против часовой")
+        menu.addSeparator()
+        act_del = menu.addAction("Удалить")
+
+        chosen = menu.exec_(self.file_list.mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen == act_dup:
+            self.duplicate_selected()
+        elif chosen == act_rot_cw:
+            self.rotate_selected(True)
+        elif chosen == act_rot_ccw:
+            self.rotate_selected(False)
+        elif chosen == act_del:
+            self.delete_selected()
+
+    # ----- холст: контекстное меню -----
+    def _canvas_context_menu(self, pos):
+        scene_pos = self.view.mapToScene(pos)
+        photo = None
+        for it in self.scene.items(scene_pos):
+            p = it.data(0)
+            if p is not None:
+                photo = p
+                break
+        if photo is None:
+            return
+        if not photo.selected:
+            self.scene.select_photo(photo)
+
+        menu = QMenu(self)
+        act_dup = menu.addAction("Дублировать")
+        act_rot_cw = menu.addAction("Повернуть по часовой")
+        act_rot_ccw = menu.addAction("Повернуть против часовой")
+        menu.addSeparator()
+        act_del = menu.addAction("Удалить")
+
+        chosen = menu.exec_(self.view.mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen == act_dup:
+            self.duplicate_selected()
+        elif chosen == act_rot_cw:
+            self.rotate_selected(True)
+        elif chosen == act_rot_ccw:
+            self.rotate_selected(False)
+        elif chosen == act_del:
+            self.delete_selected()
+
+    # ----- действия -----
     def add_images(self):
         files, _ = QFileDialog.getOpenFileNames(
             self, "Выберите изображения", "",
@@ -608,10 +811,30 @@ class PrintManager(QMainWindow):
         for f in files:
             photo = self.scene.add_photo(f)
             if photo:
-                item = QListWidgetItem(os.path.basename(f))
-                item.setData(Qt.UserRole, photo)
-                self.file_list.addItem(item)
+                self._register_photo_in_list(photo)
         self.view.fit_page()
+
+    def delete_selected(self):
+        removed = self.scene.remove_selected()
+        if not removed:
+            return
+        removed_ids = set(id(p) for p in removed)
+        for i in range(self.file_list.count() - 1, -1, -1):
+            item = self.file_list.item(i)
+            photo = item.data(Qt.UserRole)
+            if photo is not None and id(photo) in removed_ids:
+                self.file_list.takeItem(i)
+
+    def duplicate_selected(self):
+        new_photos = self.scene.duplicate_selected()
+        for p in new_photos:
+            self._register_photo_in_list(p)
+        self._sync_list_selection()
+
+    def rotate_selected(self, clockwise=True):
+        if not self.scene.selected_photos():
+            return
+        self.scene.rotate_selected(clockwise)
 
     def clear_sheet(self):
         self.scene.clear_photos()
@@ -637,7 +860,10 @@ class PrintManager(QMainWindow):
             y = margin + r * cell_h + gap
             cw = cell_w - 2 * gap
             ch = cell_h - 2 * gap
-            ar = photo.pixmap.width() / photo.pixmap.height()
+            if photo.rotation in (90, 270):
+                ar = photo.pixmap.height() / photo.pixmap.width()
+            else:
+                ar = photo.pixmap.width() / photo.pixmap.height()
             if cw / ch > ar:
                 h2 = ch
                 w2 = h2 * ar
@@ -649,17 +875,38 @@ class PrintManager(QMainWindow):
         self.scene.redraw()
         self.view.fit_page()
 
-    # ---------- Инструмент "линейка" ----------
+    # ----- клавиатура -----
+    def _view_key_press(self, event):
+        if event.key() == Qt.Key_Delete:
+            self.delete_selected()
+            return
+        if event.key() == Qt.Key_R:
+            self.rotate_selected(not (event.modifiers() & Qt.ShiftModifier))
+            return
+        if event.key() == Qt.Key_D and (event.modifiers() & Qt.ControlModifier):
+            self.duplicate_selected()
+            return
+        if event.key() == Qt.Key_A and (event.modifiers() & Qt.ControlModifier):
+            for p in self.scene.photos:
+                p.selected = True
+            self.scene.redraw()
+            self._sync_list_selection()
+            return
+        if event.key() == Qt.Key_Escape:
+            self.scene.clear_selection()
+            self._sync_list_selection()
+            return
+        QGraphicsView.keyPressEvent(self.view, event)
+
+    # ----- линейка -----
     def on_ruler_toggled(self, checked):
         if checked:
             self._tool = "ruler"
             self.view.setCursor(QCursor(Qt.CrossCursor))
-            # выходим из режима перемещения фото
             self._drag_mode = None
         else:
             self._tool = "select"
             self.view.setCursor(QCursor(Qt.ArrowCursor))
-            # убираем превью, если что-то осталось
             if self._ruler_preview is not None:
                 self.scene.removeItem(self._ruler_preview)
                 self._ruler_preview = None
@@ -668,18 +915,18 @@ class PrintManager(QMainWindow):
     def clear_rulers(self):
         self.scene.clear_rulers()
 
-    # ---------- Мышь ----------
+    # ----- мышь на холсте -----
     def _view_mouse_press(self, event):
         if event.button() == Qt.MiddleButton:
             self.view._panning = True
             self.view._pan_start = event.pos()
             self.view.setCursor(QCursor(Qt.ClosedHandCursor))
             return
+
         if event.button() != Qt.LeftButton:
             QGraphicsView.mousePressEvent(self.view, event)
             return
 
-        # Режим линейки
         if self._tool == "ruler":
             scene_pos = self.view.mapToScene(event.pos())
             self._ruler_start = scene_pos
@@ -691,14 +938,14 @@ class PrintManager(QMainWindow):
             self.scene.addItem(self._ruler_preview)
             return
 
-        # Обычный режим
         scene_pos = self.view.mapToScene(event.pos())
         items = self.scene.items(scene_pos)
 
+        # 1) маркер ресайза — только у выделенного
         for it in items:
             photo = it.data(1)
             corner = it.data(2)
-            if photo is not None and corner is not None:
+            if photo is not None and corner is not None and photo.selected:
                 self._drag_mode = "resize"
                 self._drag_photo = photo
                 self._drag_corner = corner
@@ -709,9 +956,18 @@ class PrintManager(QMainWindow):
                 )
                 return
 
+        # 2) само фото
         for it in items:
             photo = it.data(0)
             if photo is not None:
+                additive = bool(event.modifiers() & Qt.ControlModifier)
+                if additive:
+                    self.scene.toggle_photo_selection(photo)
+                else:
+                    if not photo.selected:
+                        self.scene.select_photo(photo)
+                self._sync_list_selection()
+                # начинаем перемещение
                 self._drag_mode = "move"
                 self._drag_photo = photo
                 self._drag_start = scene_pos
@@ -721,6 +977,9 @@ class PrintManager(QMainWindow):
                 )
                 return
 
+        # 3) клик по пустому месту — снимаем выделение
+        self.scene.clear_selection()
+        self._sync_list_selection()
         QGraphicsView.mousePressEvent(self.view, event)
 
     def _view_mouse_move(self, event):
@@ -733,7 +992,6 @@ class PrintManager(QMainWindow):
                 self.view.verticalScrollBar().value() - delta.y())
             return
 
-        # Режим линейки - обновляем превью
         if self._tool == "ruler":
             if self._ruler_start is not None and self._ruler_preview is not None:
                 scene_pos = self.view.mapToScene(event.pos())
@@ -744,8 +1002,9 @@ class PrintManager(QMainWindow):
             scene_pos = self.view.mapToScene(event.pos())
             cursor = Qt.ArrowCursor
             for it in self.scene.items(scene_pos):
-                if it.data(2) is not None:
-                    corner = it.data(2)
+                photo = it.data(1)
+                corner = it.data(2)
+                if photo is not None and corner is not None and photo.selected:
                     cursor = Qt.SizeFDiagCursor if corner in ("tl", "br") else Qt.SizeBDiagCursor
                     break
             self.view.setCursor(QCursor(cursor))
@@ -781,7 +1040,10 @@ class PrintManager(QMainWindow):
                 new_x, new_y = x0 + w0 - new_w, y0 + h0 - new_h
 
             if self.keep_aspect.isChecked():
-                ar = photo.pixmap.width() / photo.pixmap.height()
+                if photo.rotation in (90, 270):
+                    ar = photo.pixmap.height() / photo.pixmap.width()
+                else:
+                    ar = photo.pixmap.width() / photo.pixmap.height()
                 if new_w / new_h > ar:
                     new_h = new_w / ar
                 else:
@@ -803,19 +1065,14 @@ class PrintManager(QMainWindow):
         if event.button() == Qt.MiddleButton and getattr(self.view, "_panning", False):
             self.view._panning = False
             self.view._pan_start = None
-            if self._tool == "ruler":
-                self.view.setCursor(QCursor(Qt.CrossCursor))
-            else:
-                self.view.setCursor(QCursor(Qt.ArrowCursor))
+            self.view.setCursor(QCursor(Qt.CrossCursor if self._tool == "ruler" else Qt.ArrowCursor))
             return
 
-        # Режим линейки - завершаем и рисуем финальную
         if self._tool == "ruler" and self._ruler_start is not None:
             scene_pos = self.view.mapToScene(event.pos())
             if self._ruler_preview is not None:
                 self.scene.removeItem(self._ruler_preview)
                 self._ruler_preview = None
-            # Если сдвинули хотя бы на пару пикселей - фиксируем
             if (abs(scene_pos.x() - self._ruler_start.x()) +
                     abs(scene_pos.y() - self._ruler_start.y())) > 3:
                 self.scene.draw_ruler(self._ruler_start, scene_pos)
@@ -830,7 +1087,7 @@ class PrintManager(QMainWindow):
             self.view.setCursor(QCursor(Qt.ArrowCursor))
         QGraphicsView.mouseReleaseEvent(self.view, event)
 
-    # ---------- Печать ----------
+    # ----- печать -----
     def build_print_image(self, dpi=300):
         w_mm, h_mm = self.current_paper_mm()
         w_px = int(w_mm / 25.4 * dpi)
@@ -848,28 +1105,35 @@ class PrintManager(QMainWindow):
             h = photo.size_mm.height() / 25.4 * dpi
             target = QRectF(x, y, w, h)
 
+            if photo.rotation % 360 == 0:
+                base_pix = photo.pixmap
+            else:
+                transform = QTransform()
+                transform.rotate(photo.rotation)
+                base_pix = photo.pixmap.transformed(transform, Qt.SmoothTransformation)
+
             mode = self.fit_mode.currentIndex()
             if mode == 0:
-                scaled = photo.pixmap.scaled(int(w), int(h),
-                                             Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                scaled = base_pix.scaled(int(w), int(h),
+                                         Qt.KeepAspectRatio, Qt.SmoothTransformation)
                 draw_rect = QRectF(x + (w - scaled.width()) / 2,
                                    y + (h - scaled.height()) / 2,
                                    scaled.width(), scaled.height())
                 painter.drawPixmap(draw_rect, scaled, QRectF(scaled.rect()))
             elif mode == 1:
                 ar_target = w / h
-                ar_img = photo.pixmap.width() / photo.pixmap.height()
+                ar_img = base_pix.width() / base_pix.height()
                 if ar_img > ar_target:
-                    crop_w = photo.pixmap.height() * ar_target
-                    src = QRectF((photo.pixmap.width() - crop_w) / 2, 0,
-                                 crop_w, photo.pixmap.height())
+                    crop_w = base_pix.height() * ar_target
+                    src = QRectF((base_pix.width() - crop_w) / 2, 0,
+                                 crop_w, base_pix.height())
                 else:
-                    crop_h = photo.pixmap.width() / ar_target
-                    src = QRectF(0, (photo.pixmap.height() - crop_h) / 2,
-                                 photo.pixmap.width(), crop_h)
-                painter.drawPixmap(target, photo.pixmap, src)
+                    crop_h = base_pix.width() / ar_target
+                    src = QRectF(0, (base_pix.height() - crop_h) / 2,
+                                 base_pix.width(), crop_h)
+                painter.drawPixmap(target, base_pix, src)
             else:
-                painter.drawPixmap(target, photo.pixmap, QRectF(photo.pixmap.rect()))
+                painter.drawPixmap(target, base_pix, QRectF(base_pix.rect()))
 
             painter.setPen(QPen(QColor(180, 180, 180), max(1, int(dpi / 600))))
             painter.drawRect(target)
@@ -935,15 +1199,13 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(DARK_STYLE)
-    
-    # Берём путь к файлу из аргументов командной строки (если есть)
-    # sys.argv[0] — это путь к самому exe, sys.argv[1] — первый переданный аргумент
+
     initial_file = None
     if len(sys.argv) > 1:
         candidate = sys.argv[1]
         if os.path.isfile(candidate):
             initial_file = candidate
-    
+
     win = PrintManager(initial_file=initial_file)
     win.show()
     sys.exit(app.exec_())
